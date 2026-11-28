@@ -1,6 +1,7 @@
 <script lang="ts">
     import { onDestroy, onMount, setContext, tick } from 'svelte';
     import { get, writable } from 'svelte/store';
+    import { Notice } from 'obsidian';
     import type { App } from 'obsidian';
     import CascadeTheme from './themes/cascade/CascadeTheme.svelte';
     import GridNoteFloatingToolbar from './controls/GridNoteFloatingToolbar.svelte';
@@ -23,7 +24,6 @@
         writePersistedFoldState,
         type PersistedFoldState
     } from '../utils/foldStorage';
-    import { GridNoteRangeEditorModalManager } from '../utils/GridNoteRangeEditorModal';
     import { isGridNotePrefaceNode } from '../utils/treeNodeKind';
     import {
         createRevealAnchorFromTreeNode,
@@ -58,9 +58,7 @@
     import {
         isEditableElement,
         isFileSwitcherShortcutEvent,
-        isFloatingEditorElement,
         isInsertShortcutEvent,
-        isKeyboardEventFromModalOrFloatingEditor,
         isRedoShortcutEvent,
         isSearchShortcutEvent,
         isUndoShortcutEvent,
@@ -172,6 +170,7 @@
     let previousActiveEditorId: string | null = null;
     let lastKeyboardSelectionAt = 0;
     let stageEl: HTMLElement | null = null;
+    let isOpeningFileSwitcher = false;
     const stageScroller = new StageScroller();
     let viewportScrollIdleTimeout = 0;
     let pendingEditSaveViewportAnchor: GridNoteEditSaveViewportAnchor | null = null;
@@ -1410,8 +1409,8 @@
         return true;
     }
 
-    function focusStageContainer() {
-        if (!stageEl) {
+    export function focusStageContainer(): void {
+        if (!stageEl || !canFocusGridNoteStage(stageEl)) {
             return;
         }
 
@@ -1601,27 +1600,38 @@
         clearSelectedCardState({ focusStage: true });
     }
 
-    function isCurrentGridNoteScopeActive(event: KeyboardEvent): boolean {
-        if (!stageEl || !stageEl.isConnected) {
+    function canFocusGridNoteStage(stage: HTMLElement): boolean {
+        const doc = stage.ownerDocument;
+        if (!stage.isConnected || !doc.hasFocus() || doc.querySelector('.modal-container')) {
             return false;
         }
 
-        const workspaceLeaf = stageEl.closest('.workspace-leaf');
-        if (workspaceLeaf instanceof HTMLElement) {
-            return workspaceLeaf.classList.contains('mod-active');
+        const workspaceLeaf = stage.closest('.workspace-leaf');
+        return !workspaceLeaf || workspaceLeaf.classList.contains('mod-active');
+    }
+
+    async function openFileSwitcher(): Promise<void> {
+        if (!onOpenSiblingFileSwitcher || isOpeningFileSwitcher) {
+            return;
         }
 
-        if (typeof event.composedPath === 'function') {
-            const eventPath = event.composedPath();
-            if (eventPath.includes(stageEl)) {
-                return true;
+        const requestedSourcePath = sourcePath;
+        isOpeningFileSwitcher = true;
+        try {
+            const nodeId = get(activeEditorId);
+            if (nodeId) {
+                await saveHandlers.get(nodeId)?.();
             }
-        }
 
-        const activeElement = document.activeElement;
-        return activeElement instanceof HTMLElement
-            ? stageEl.contains(activeElement)
-            : false;
+            if (stageEl?.isConnected && sourcePath === requestedSourcePath) {
+                await onOpenSiblingFileSwitcher();
+            }
+        } catch (error) {
+            console.error('GridNote: 文件切换操作失败', error);
+            new Notice('GridNote 无法打开文件切换器，请重试');
+        } finally {
+            isOpeningFileSwitcher = false;
+        }
     }
 
     function isStageScrollKey(event: KeyboardEvent): boolean {
@@ -1636,48 +1646,14 @@
         return event.target === stageEl && STAGE_FOCUS_SCROLL_KEYS.has(event.key);
     }
 
-    function handleGlobalCardKeydown(event: KeyboardEvent) {
-        if (GridNoteRangeEditorModalManager.getExistingInstance()?.hasOpenModal()) {
-            return;
-        }
-
-        if (isKeyboardEventFromModalOrFloatingEditor(event.target)) {
-            const isEscape = event.key === 'Escape';
-            const isSaveShortcut = event.key === 'Enter'
-                && (event.ctrlKey || event.metaKey);
-
-            if (isEscape || isSaveShortcut) {
-                event.stopPropagation();
-                event.stopImmediatePropagation();
-                const nodeId = get(activeEditorId);
-                const handler = nodeId ? saveHandlers.get(nodeId) : undefined;
-                if (handler) {
-                    void handler().catch((error) => {
-                        console.error('GridNote: 卡片编辑提交失败', error);
-                    });
-                }
-            }
-            return;
-        }
-
-        const hasSelectedNode = get(selectedCardId) !== null;
-        const isEscClearSelection = hasSelectedNode
-            && !event.ctrlKey
-            && !event.metaKey
-            && !event.altKey
-            && event.key === 'Escape';
-        if (event.defaultPrevented) {
-            return;
-        }
-
-        if (!isCurrentGridNoteScopeActive(event) && !isEscClearSelection) {
-            return;
-        }
-
-        const activeElement = document.activeElement;
+    function handleStageKeydown(event: KeyboardEvent) {
         if (
-            get(activeEditorId) !== null
-            || (isEditableElement(activeElement) && !isFloatingEditorElement(activeElement))
+            event.defaultPrevented
+            || event.isComposing
+            || !stageEl
+            || !canFocusGridNoteStage(stageEl)
+            || get(activeEditorId) !== null
+            || isEditableElement(event.target)
         ) {
             return;
         }
@@ -1728,9 +1704,9 @@
 
             event.preventDefault();
             event.stopPropagation();
-            void Promise.resolve(onOpenSiblingFileSwitcher()).catch((error) => {
-                console.error('GridNote: 文件切换操作失败', error);
-            });
+            if (!event.repeat) {
+                void openFileSwitcher();
+            }
             return;
         }
 
@@ -2153,7 +2129,7 @@
             true
         );
         stageEl?.addEventListener('click', handleStageClick);
-        window.addEventListener('keydown', handleGlobalCardKeydown, true);
+        stageEl?.addEventListener('keydown', handleStageKeydown, true);
 
         return () => {
             clearViewportScrollIdleTimeout();
@@ -2172,7 +2148,7 @@
                 true
             );
             stageEl?.removeEventListener('click', handleStageClick);
-            window.removeEventListener('keydown', handleGlobalCardKeydown, true);
+            stageEl?.removeEventListener('keydown', handleStageKeydown, true);
         };
     });
 
@@ -2202,7 +2178,7 @@
                 {app}
                 {sourcePath}
             />
-            <FloatingCardEditor {app} />
+            <FloatingCardEditor {app} onOpenFileSwitcher={onOpenSiblingFileSwitcher ? openFileSwitcher : null} />
         {:else}
             <div class="gridnote-empty-state">
                 <strong class="gridnote-empty-title">No tree data</strong>
@@ -2221,7 +2197,7 @@
         {canUndo}
         {canRedo}
         {onOpenTextSearch}
-        {onOpenSiblingFileSwitcher}
+        onOpenSiblingFileSwitcher={onOpenSiblingFileSwitcher ? openFileSwitcher : null}
         {onOpenSettings}
         {onUndo}
         {onRedo}

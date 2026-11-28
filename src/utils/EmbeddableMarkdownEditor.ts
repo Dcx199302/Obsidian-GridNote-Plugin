@@ -60,7 +60,8 @@ interface NativeEditorLike {
 interface WidgetEditorLike {
 	editable?: boolean;
 	showEditor?: () => void;
-	unload?: () => void;
+	load(): void;
+	unload(): void;
 	editMode?: {
 		editor?: NativeEditorLike;
 	};
@@ -89,6 +90,7 @@ export class EmbeddableMarkdownEditor extends Component {
 	private editorEl: HTMLElement | null = null;
 	private _value: string;
 	private hasShownEditor = false;
+	private isDestroyed = false;
 
 	constructor(
 		app: App,
@@ -101,6 +103,7 @@ export class EmbeddableMarkdownEditor extends Component {
 		this.options = options;
 		this._value = options.value ?? "";
 
+		this.load();
 		this.readyPromise = this.initialize();
 	}
 
@@ -135,14 +138,17 @@ export class EmbeddableMarkdownEditor extends Component {
 		return this.readyPromise;
 	}
 
-	async initialize(): Promise<void> {
+	private async initialize(): Promise<void> {
 		try {
-			const created = await this.createObsidianEditor();
-			if (!created) {
-				this.createTextareaEditor();
+			if (await this.createObsidianEditor()) {
+				return;
 			}
 		} catch (error) {
 			console.warn("EmbeddableMarkdownEditor: initialization failed", error);
+		}
+
+		if (!this.isDestroyed) {
+			this.unloadWidgetEditor();
 			this.createTextareaEditor();
 		}
 	}
@@ -294,19 +300,24 @@ export class EmbeddableMarkdownEditor extends Component {
 	}
 
 	destroy(): void {
-		if (this.widgetEditor) {
-			try {
-				this.widgetEditor.unload?.();
-			} catch (error) {
-				console.warn("EmbeddableMarkdownEditor: failed to unload widget editor", error);
-			}
-			this.widgetEditor = null;
+		if (this.isDestroyed) {
+			return;
 		}
-
+		this.isDestroyed = true;
+		super.unload();
+		this.unloadWidgetEditor();
 		this.editorEl = null;
 		this.hasShownEditor = false;
 		this.containerEl.replaceChildren();
-		super.unload();
+	}
+
+	private unloadWidgetEditor(): void {
+		try {
+			this.widgetEditor?.unload();
+		} catch (error) {
+			console.warn("EmbeddableMarkdownEditor: failed to unload widget editor", error);
+		}
+		this.widgetEditor = null;
 	}
 
 	private async createObsidianEditor(): Promise<boolean> {
@@ -328,6 +339,8 @@ export class EmbeddableMarkdownEditor extends Component {
 
 		this.widgetEditor = widgetEditor;
 		this.widgetEditor.editable = true;
+		// Loading the widget ensures it releases Obsidian's active editor on unload.
+		this.widgetEditor.load();
 		this.reveal(true);
 
 		const editor = this.widgetEditor.editMode?.editor;
@@ -335,7 +348,10 @@ export class EmbeddableMarkdownEditor extends Component {
 			return false;
 		}
 
-		this.editorEl = await this.waitForEditorElement(editor);
+		const editorEl = await this.waitForEditorElement(editor);
+		if (this.isDestroyed || !editorEl) {
+			return false;
+		}
 
 		if (this._value) {
 			this.applyValueToNativeEditor(editor, this._value);
@@ -398,7 +414,7 @@ export class EmbeddableMarkdownEditor extends Component {
 			window.requestAnimationFrame(() => resolve());
 		});
 
-		return this.resolveEditorElement(editor);
+		return this.isDestroyed ? null : this.resolveEditorElement(editor);
 	}
 
 	private applyValueToNativeEditor(
@@ -474,6 +490,10 @@ export class EmbeddableMarkdownEditor extends Component {
 		};
 
 		const keydownHandler = (event: KeyboardEvent) => {
+			if (event.defaultPrevented || event.isComposing) {
+				return;
+			}
+
 			if (event.key === "Escape") {
 				this.options.onEscape?.(this);
 				event.preventDefault();
@@ -577,6 +597,10 @@ export class EmbeddableMarkdownEditor extends Component {
 		this.registerDomEvent(textarea, "input", syncTextareaValue);
 
 		const keydownHandler = (event: KeyboardEvent) => {
+			if (event.defaultPrevented || event.isComposing) {
+				return;
+			}
+
 			if (event.key === "Escape") {
 				this.options.onEscape?.(this);
 				event.preventDefault();

@@ -1,9 +1,10 @@
 <script lang="ts">
     import type { App } from 'obsidian';
-    import { Notice, Scope } from 'obsidian';
+    import { Keymap, Notice, Scope } from 'obsidian';
     import { getContext, onDestroy, tick } from 'svelte';
     import { get, readable } from 'svelte/store';
     import { EmbeddableMarkdownEditor } from '../../../utils/EmbeddableMarkdownEditor';
+    import { isFileSwitcherShortcutEvent } from '../../gridNoteContent/keyboardInteraction';
     import {
         gridNoteCardEditingContextKey,
         type GridNoteCardEditingContext,
@@ -13,6 +14,7 @@
 
     export let app: App | null = null;
     export let placeholder: string = '在此编辑 Markdown 内容...';
+    export let onOpenFileSwitcher: (() => Promise<void>) | null = null;
 
     type IdleCapableWindow = Window & typeof globalThis & {
         requestIdleCallback?: (
@@ -43,13 +45,11 @@
     let isInitializingEditor = false;
     let isEditorReady = false;
     let isSaving = false;
+    let savePromise: Promise<void> | null = null;
     let loadedNodeId: string | null = null;
-    let draftText = '';
     let baselineDraftText = '';
-    let hasGlobalKeyListener = false;
     let hasGlobalPointerListener = false;
     let editorScope: Scope | null = null;
-    let hasScopeCaptureBlocker = false;
     let recoveryAttempts = 0;
     let prewarmHandle = 0;
     let prewarmUsesIdleCallback = false;
@@ -160,18 +160,14 @@
             destroyEditor();
             scheduleEditorInitialization();
         } else {
-            draftText = createEditorValue(activeRegistration.node);
-            scheduleEditorDraftLoad($activeEditorId, draftText);
+            scheduleEditorDraftLoad($activeEditorId, createEditorValue(activeRegistration.node));
         }
     }
 
     $: if (isActive) {
-        setupEditorScope();
-        setupGlobalKeyListener();
         setupGlobalPointerListener();
     } else {
         teardownEditorScope();
-        teardownGlobalKeyListener();
         teardownGlobalPointerListener();
     }
 
@@ -292,8 +288,7 @@
                 editor.setValue(nextValue);
             }
 
-            draftText = editor.value;
-            baselineDraftText = draftText;
+            baselineDraftText = editor.value;
             loadedNodeId = nodeId;
             isEditorReady = true;
             recoveryAttempts = 0;
@@ -348,25 +343,48 @@
         };
     }
 
-    function handleSaveShortcut(evt: KeyboardEvent) {
-        evt.preventDefault();
-        evt.stopPropagation();
-        requestSaveAndClose();
-    }
-
-    function setupEditorScope() {
-        if (!app || editorScope) {
+    function handleEditorFocusIn() {
+        if (!app || !isActive || editorScope) {
             return;
         }
 
-        editorScope = new Scope();
-        editorScope.register([], 'Escape', handleSaveShortcut);
-        editorScope.register(['Mod'], 'Enter', handleSaveShortcut);
-        app.keymap.pushScope(editorScope);
+        // 编辑命令和用户自定义快捷键继续交由 Obsidian 处理。
+        editorScope = new Scope(app.scope);
+        editorScope.register(null, null, (event) => {
+            if (
+                event.defaultPrevented
+                || event.isComposing
+                || !shellEl
+                || !event.composedPath().includes(shellEl)
+            ) {
+                return;
+            }
 
-        if (!hasScopeCaptureBlocker) {
-            document.addEventListener('keydown', scopeCaptureBlocker, true);
-            hasScopeCaptureBlocker = true;
+            if (onOpenFileSwitcher && isFileSwitcherShortcutEvent(event)) {
+                if (!event.repeat) {
+                    void onOpenFileSwitcher();
+                }
+                return false;
+            }
+
+            const isEscape = event.key === 'Escape'
+                && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+            const isSave = !event.shiftKey && !event.altKey
+                && Keymap.isModifier(event, 'Mod')
+                && (event.key === 'Enter' || event.key.toLowerCase() === 's');
+            if (isEscape || isSave) {
+                requestSaveAndClose();
+                return false;
+            }
+
+            return undefined;
+        });
+        app.keymap.pushScope(editorScope);
+    }
+
+    function handleEditorFocusOut(event: FocusEvent) {
+        if (!isTargetInsideEditor(event.relatedTarget)) {
+            teardownEditorScope();
         }
     }
 
@@ -374,20 +392,6 @@
         if (editorScope && app) {
             app.keymap.popScope(editorScope);
             editorScope = null;
-        }
-
-        if (hasScopeCaptureBlocker) {
-            document.removeEventListener('keydown', scopeCaptureBlocker, true);
-            hasScopeCaptureBlocker = false;
-        }
-    }
-
-    function scopeCaptureBlocker(evt: KeyboardEvent) {
-        if (!isActive || isSaving) {
-            return;
-        }
-        if (evt.key === 'Escape' || (evt.key === 'Enter' && (evt.ctrlKey || evt.metaKey))) {
-            evt.stopImmediatePropagation();
         }
     }
 
@@ -450,22 +454,6 @@
         requestSaveAndClose();
     }
 
-    function setupGlobalKeyListener() {
-        if (hasGlobalKeyListener) {
-            return;
-        }
-
-        hasGlobalKeyListener = true;
-    }
-
-    function teardownGlobalKeyListener() {
-        if (!hasGlobalKeyListener) {
-            return;
-        }
-
-        hasGlobalKeyListener = false;
-    }
-
     function setupGlobalPointerListener() {
         if (hasGlobalPointerListener) {
             return;
@@ -501,8 +489,6 @@
         const nextDraftValue = isPrewarm || !activeRegistration
             ? ''
             : createEditorValue(activeRegistration.node);
-        draftText = nextDraftValue;
-
         try {
             // 原生嵌入编辑器自身也会在初始化阶段灌入内容。
             // 这里统一用空值建 editor，待 ready 后再走单点赋值，
@@ -512,9 +498,6 @@
                 placeholder,
                 cls: 'gridnote-embedded-markdown-editor',
                 skipInitialCursor: true,
-                onChange: (value) => {
-                    draftText = value;
-                },
                 onEnter: (_editor, mod) => {
                     if (!mod) {
                         return false;
@@ -599,9 +582,16 @@
         scheduleEditorInitialization();
     }
 
-    async function saveAndClose(): Promise<void> {
+    function saveAndClose(): Promise<void> {
+        savePromise ??= saveCurrentCard().finally(() => {
+            savePromise = null;
+        });
+        return savePromise;
+    }
+
+    async function saveCurrentCard(): Promise<void> {
         const nodeId = get(activeEditorId);
-        if (!editingContext || !nodeId || isSaving) {
+        if (!editingContext || !nodeId) {
             return;
         }
 
@@ -612,7 +602,8 @@
             return;
         }
 
-        const nextDraft = createDraftFromEditorValue(draftText);
+        const currentValue = loadedNodeId === nodeId ? editor?.value : undefined;
+        const nextDraft = createDraftFromEditorValue(currentValue ?? baselineDraftText);
         if (
             nextDraft.content === baselineDraftText
         ) {
@@ -639,6 +630,7 @@
         cancelEditorPrewarm();
         cancelEditorValueApply();
         cancelEditorCursorApply();
+        teardownEditorScope();
         isEditorReady = false;
         loadedNodeId = null;
         editor?.destroy();
@@ -658,8 +650,6 @@
         cancelEditorPrewarm();
         cancelEditorValueApply();
         cancelEditorCursorApply();
-        teardownEditorScope();
-        teardownGlobalKeyListener();
         teardownGlobalPointerListener();
         destroyEditor();
     });
@@ -672,7 +662,12 @@
         aria-hidden={!isActive}
         bind:this={layerEl}
     >
-        <div class="floating-card-editor-shell" bind:this={shellEl}>
+        <div
+            class="floating-card-editor-shell"
+            bind:this={shellEl}
+            on:focusin={handleEditorFocusIn}
+            on:focusout={handleEditorFocusOut}
+        >
             <div class="floating-card-editor-host" bind:this={editorHostEl}></div>
         </div>
     </div>
@@ -742,7 +737,6 @@
         box-shadow: none !important;
         padding-inline-start: 0 !important;
         overflow: hidden;
-        overscroll-behavior: contain;
         color: var(--text-normal);
         font-family:
             var(--font-text),
@@ -775,6 +769,7 @@
         min-height: 60px;
         box-sizing: border-box;
         resize: none;
+        field-sizing: content;
         overflow: auto;
         font-family: inherit;
     }
@@ -786,11 +781,10 @@
         font-size: var(--font-text-size) !important;
     }
 
-    .floating-card-editor-host :global(.cm-scroller) {
+    .floating-card-editor-host :global(.markdown-source-view > .cm-editor > .cm-scroller) {
         flex: 1 1 auto;
         min-height: 60px;
-        max-height: 100%;
-        overflow: auto;
+        overflow: visible;
         font-family: inherit;
         font-size: var(--font-text-size) !important;
     }

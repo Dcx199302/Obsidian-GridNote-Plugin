@@ -66,6 +66,7 @@ import type { GridNoteMarkdownModeState } from './markdownMode/types';
 import type { PersistedFoldState } from '../utils/foldStorage';
 
 type GridNoteContentInstance = GridNoteContent & {
+    focusStageContainer(): void;
     selectNodeById(nodeId: string, options?: GridNoteCardSelectionOptions): boolean;
 };
 
@@ -504,6 +505,8 @@ export class GridNoteMarkdownModeManager {
         state.manualDisabledFilePath = null;
         state.manualEnabledFilePath = view.file?.path ?? null;
         this.enableMode(view, state);
+        const contentComponent = state.component as GridNoteContentInstance | null;
+        contentComponent?.focusStageContainer();
     }
 
     private enableMode(

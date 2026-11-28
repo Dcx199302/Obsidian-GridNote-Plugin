@@ -17,37 +17,6 @@ export function isEditableElement(target: EventTarget | null): boolean {
     return Boolean(target.closest('.cm-editor, [contenteditable="true"]'));
 }
 
-export function isFloatingEditorElement(target: EventTarget | null): boolean {
-    if (!(target instanceof HTMLElement)) {
-        return false;
-    }
-
-    return Boolean(target.closest('.floating-card-editor-layer'));
-}
-
-function resolveKeyboardTargetElement(target: EventTarget | null): HTMLElement | null {
-    if (target instanceof HTMLElement) {
-        return target;
-    }
-
-    if (target instanceof Node) {
-        return target.parentElement;
-    }
-
-    return null;
-}
-
-export function isKeyboardEventFromModalOrFloatingEditor(target: EventTarget | null): boolean {
-    const targetEl = resolveKeyboardTargetElement(target);
-    if (!targetEl) {
-        return false;
-    }
-
-    return Boolean(
-        targetEl.closest('.modal-container, .floating-card-editor-layer')
-    );
-}
-
 export function isInsertShortcutEvent(event: KeyboardEvent): boolean {
     return event.shiftKey
         && (event.metaKey || event.ctrlKey)
