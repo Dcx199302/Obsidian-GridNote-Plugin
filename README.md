@@ -43,6 +43,26 @@ npm run test
 npm run build
 ```
 
+## 发布流程
+
+- 发布产物固定为 `main.js`、`manifest.json`、`styles.css`
+- 推送 tag 后由 [release.yml](.github/workflows/release.yml) 自动构建并在当前仓库创建 Release
+
+### 1. 准备版本
+
+1. 修改 `package.json` 中的 `version`
+2. 执行 `npm run version` 同步 `manifest.json` 与 `versions.json`
+3. 运行 `npm run test && npm run build` 验证
+4. 提交并推送版本变更
+
+### 2. 打 tag 并推送
+
+```bash
+git tag "1.1.0"
+git push origin "1.1.0"
+```
+
+
 Requires Node.js 20+ and Obsidian 0.15.0+ (desktop only).
 
 ## License
